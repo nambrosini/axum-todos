@@ -1,0 +1,35 @@
+mod common;
+
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+#[sqlx::test]
+async fn hello_world_returns_200_and_greeting(pool: PgPool) {
+    let app = common::test_app(pool).await;
+
+    let response = app
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"Hello world!");
+}
+
+#[sqlx::test]
+async fn cache_test_returns_200(pool: PgPool) {
+    let app = common::test_app(pool).await;
+
+    let response = app
+        .oneshot(Request::get("/cache-test").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+}
