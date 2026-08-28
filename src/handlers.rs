@@ -7,7 +7,7 @@ use redis::AsyncCommands;
 use crate::{
     config::EXPIRATION,
     error::{ApiError, JSON_ERROR, REDIS_ERROR},
-    models::{Todo, UpdateTodo},
+    models::Todo,
     state::AppState,
 };
 
@@ -43,7 +43,7 @@ pub async fn get_todo(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(|e| ApiError::not_found(e.to_string()))?;
+    .map_err(|e| ApiError::internal(e.to_string()))?;
 
     if let Some(todo) = todo {
         let json_str = serde_json::to_string(&todo).map_err(JSON_ERROR)?;
@@ -57,19 +57,23 @@ pub async fn get_todo(
         return Ok(Json(todo));
     }
 
-    Err(ApiError::not_found("Todo with id {id} not found."))
+    Err(ApiError::not_found(format!("Todo with id {id} not found.")))
 }
 
 pub async fn create_todo(
     State(state): State<AppState>,
-    Json(payload): Json<UpdateTodo>,
+    Json(payload): Json<Todo>,
 ) -> Result<Json<Todo>, ApiError> {
+    if payload.title.trim().is_empty() {
+        return Err(ApiError::bad_request("title is required"));
+    }
+
     let todo = sqlx::query_as!(
         Todo,
         "INSERT INTO todos (title, description, done) VALUES ($1, $2, $3) RETURNING id, title, description, done",
         payload.title,
         payload.description,
-        payload.done
+        payload.done.unwrap_or_default(),
     )
     .fetch_one(&state.db)
     .await
@@ -81,8 +85,12 @@ pub async fn create_todo(
 pub async fn update_todo(
     Path(id): Path<i32>,
     State(mut state): State<AppState>,
-    Json(payload): Json<UpdateTodo>,
+    Json(payload): Json<Todo>,
 ) -> Result<Json<Todo>, ApiError> {
+    if payload.title.trim().is_empty() {
+        return Err(ApiError::bad_request("title is required"));
+    }
+
     let todo = sqlx::query_as!(
         Todo,
         "UPDATE todos SET title = $1, description = $2, done = $3 WHERE id = $4 RETURNING id, title, description, done",
@@ -96,7 +104,9 @@ pub async fn update_todo(
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
     if let Some(todo) = todo {
-        let _ = state.redis.del::<_, String>(format!("todo:{id}")).await;
+        if let Err(e) = state.redis.del::<_, ()>(format!("todo:{id}")).await {
+            tracing::warn!(error = %e, todo_id = id, "failed to invalidate cache");
+        }
 
         return Ok(Json(todo));
     }
@@ -118,7 +128,9 @@ pub async fn delete_todo(
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
     if let Some(todo) = todo {
-        let _ = state.redis.del::<_, String>(format!("todo:{id}")).await;
+        if let Err(e) = state.redis.del::<_, ()>(format!("todo:{id}")).await {
+            tracing::warn!(error = %e, todo_id = id, "failed to invalidate cache");
+        }
         return Ok(Json(todo));
     }
 

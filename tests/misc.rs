@@ -10,7 +10,7 @@ use tower::ServiceExt;
 
 #[sqlx::test]
 async fn hello_world_returns_200_and_greeting(pool: PgPool) {
-    let app = common::test_app(pool).await;
+    let (app, _redis) = common::test_app(pool).await;
 
     let response = app
         .oneshot(Request::get("/").body(Body::empty()).unwrap())
@@ -24,7 +24,7 @@ async fn hello_world_returns_200_and_greeting(pool: PgPool) {
 
 #[sqlx::test]
 async fn cache_test_returns_200(pool: PgPool) {
-    let app = common::test_app(pool).await;
+    let (app, _redis) = common::test_app(pool).await;
 
     let response = app
         .oneshot(Request::get("/cache-test").body(Body::empty()).unwrap())

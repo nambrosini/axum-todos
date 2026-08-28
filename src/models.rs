@@ -1,15 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+/// A todo item as stored in Postgres and served over the API.
 #[derive(Serialize, Deserialize, Clone, sqlx::FromRow)]
 pub struct Todo {
-    pub id: i32,
-    pub title: String,
-    pub description: Option<String>,
-    pub done: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct UpdateTodo {
+    pub id: Option<i32>,
     pub title: String,
     pub description: Option<String>,
     pub done: Option<bool>,

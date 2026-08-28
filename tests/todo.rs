@@ -6,7 +6,7 @@ use axum::{
     http::{Request, StatusCode},
     response::Response,
 };
-use axum_tutorial::{config::Config, models::Todo, state::create_redis_client};
+use axum_tutorial::models::Todo;
 use http_body_util::BodyExt;
 use redis::AsyncCommands;
 use serde_json::{Value, json};
@@ -42,7 +42,7 @@ async fn create(app: &Router, title: &str) -> Todo {
 
 #[sqlx::test]
 async fn create_todo_returns_the_created_todo(pool: PgPool) {
-    let app = common::test_app(pool).await;
+    let (app, _redis) = common::test_app(pool).await;
 
     let response = app
         .oneshot(json_request(
@@ -57,12 +57,28 @@ async fn create_todo_returns_the_created_todo(pool: PgPool) {
     let todo: Todo = serde_json::from_value(body_json(response).await).unwrap();
     assert_eq!(todo.title, "write tests");
     assert_eq!(todo.description.as_deref(), Some("for all handlers"));
-    assert!(!todo.done);
+    assert_eq!(todo.done, Some(false));
+}
+
+#[sqlx::test]
+async fn create_todo_returns_400_when_title_is_blank(pool: PgPool) {
+    let (app, _redis) = common::test_app(pool).await;
+
+    let response = app
+        .oneshot(json_request(
+            "POST",
+            "/todo/",
+            json!({ "title": "   ", "description": null, "done": false }),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[sqlx::test]
 async fn get_todo_returns_404_when_missing(pool: PgPool) {
-    let app = common::test_app(pool).await;
+    let (app, _redis) = common::test_app(pool).await;
 
     let response = app
         .oneshot(Request::get("/todo/999999").body(Body::empty()).unwrap())
@@ -74,13 +90,13 @@ async fn get_todo_returns_404_when_missing(pool: PgPool) {
 
 #[sqlx::test]
 async fn get_todo_hits_db_then_populates_cache(pool: PgPool) {
-    let app = common::test_app(pool).await;
+    let (app, mut redis) = common::test_app(pool).await;
     let created = create(&app, "cache me").await;
 
     let response = app
         .clone()
         .oneshot(
-            Request::get(format!("/todo/{}", created.id))
+            Request::get(format!("/todo/{}", created.id.unwrap()))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -91,9 +107,7 @@ async fn get_todo_hits_db_then_populates_cache(pool: PgPool) {
     let todo: Todo = serde_json::from_value(body_json(response).await).unwrap();
     assert_eq!(todo.id, created.id);
 
-    let config = Config::default();
-    let mut redis = create_redis_client(&config.redis_url).await.unwrap();
-    let key = format!("todo:{}", created.id);
+    let key = format!("todo:{}", created.id.unwrap());
     let cached: Option<String> = redis.get(&key).await.unwrap();
     let _: () = redis.del(&key).await.unwrap();
     assert!(cached.is_some(), "expected get_todo to populate the cache");
@@ -101,14 +115,14 @@ async fn get_todo_hits_db_then_populates_cache(pool: PgPool) {
 
 #[sqlx::test]
 async fn update_todo_returns_200_and_invalidates_cache(pool: PgPool) {
-    let app = common::test_app(pool).await;
+    let (app, mut redis) = common::test_app(pool).await;
     let created = create(&app, "before").await;
 
     // populate the cache first so we can prove the update invalidates it
     let _ = app
         .clone()
         .oneshot(
-            Request::get(format!("/todo/{}", created.id))
+            Request::get(format!("/todo/{}", created.id.unwrap()))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -119,7 +133,7 @@ async fn update_todo_returns_200_and_invalidates_cache(pool: PgPool) {
         .clone()
         .oneshot(json_request(
             "PUT",
-            &format!("/todo/{}", created.id),
+            &format!("/todo/{}", created.id.unwrap()),
             json!({ "title": "after", "description": null, "done": true }),
         ))
         .await
@@ -128,11 +142,9 @@ async fn update_todo_returns_200_and_invalidates_cache(pool: PgPool) {
     assert_eq!(response.status(), StatusCode::OK);
     let updated: Todo = serde_json::from_value(body_json(response).await).unwrap();
     assert_eq!(updated.title, "after");
-    assert!(updated.done);
+    assert!(updated.done.unwrap());
 
-    let config = Config::default();
-    let mut redis = create_redis_client(&config.redis_url).await.unwrap();
-    let key = format!("todo:{}", created.id);
+    let key = format!("todo:{}", created.id.unwrap());
     let exists: bool = redis.exists(&key).await.unwrap();
     let _: () = redis.del(&key).await.unwrap();
     assert!(!exists, "expected update_todo to invalidate the cache");
@@ -140,7 +152,7 @@ async fn update_todo_returns_200_and_invalidates_cache(pool: PgPool) {
 
 #[sqlx::test]
 async fn update_todo_returns_404_when_missing(pool: PgPool) {
-    let app = common::test_app(pool).await;
+    let (app, _redis) = common::test_app(pool).await;
 
     let response = app
         .oneshot(json_request(
@@ -156,13 +168,13 @@ async fn update_todo_returns_404_when_missing(pool: PgPool) {
 
 #[sqlx::test]
 async fn delete_todo_returns_200_and_removes_row_and_cache(pool: PgPool) {
-    let app = common::test_app(pool).await;
+    let (app, mut redis) = common::test_app(pool).await;
     let created = create(&app, "to delete").await;
 
     let response = app
         .clone()
         .oneshot(
-            Request::delete(format!("/todo/{}", created.id))
+            Request::delete(format!("/todo/{}", created.id.unwrap()))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -174,7 +186,7 @@ async fn delete_todo_returns_200_and_removes_row_and_cache(pool: PgPool) {
     let follow_up = app
         .clone()
         .oneshot(
-            Request::get(format!("/todo/{}", created.id))
+            Request::get(format!("/todo/{}", created.id.unwrap()))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -182,9 +194,7 @@ async fn delete_todo_returns_200_and_removes_row_and_cache(pool: PgPool) {
         .unwrap();
     assert_eq!(follow_up.status(), StatusCode::NOT_FOUND);
 
-    let config = Config::default();
-    let mut redis = create_redis_client(&config.redis_url).await.unwrap();
-    let key = format!("todo:{}", created.id);
+    let key = format!("todo:{}", created.id.unwrap());
     let exists: bool = redis.exists(&key).await.unwrap();
     let _: () = redis.del(&key).await.unwrap();
     assert!(!exists);
@@ -192,7 +202,7 @@ async fn delete_todo_returns_200_and_removes_row_and_cache(pool: PgPool) {
 
 #[sqlx::test]
 async fn delete_todo_returns_404_when_missing(pool: PgPool) {
-    let app = common::test_app(pool).await;
+    let (app, _redis) = common::test_app(pool).await;
 
     let response = app
         .oneshot(Request::delete("/todo/999999").body(Body::empty()).unwrap())

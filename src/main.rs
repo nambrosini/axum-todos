@@ -11,9 +11,12 @@ async fn main() -> Result<(), std::io::Error> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let config = Config::default();
+    let config = Config::from_env().unwrap_or_else(|e| {
+        eprintln!("configuration error: {e}");
+        std::process::exit(1);
+    });
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    println!("Listening on http://localhost:3000");
+    tracing::info!("listening on http://localhost:3000");
     axum::serve(listener, init_router(config).await).await
 }

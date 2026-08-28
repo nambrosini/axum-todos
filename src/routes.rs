@@ -10,6 +10,7 @@ use crate::{
     state::{AppState, create_pg_client, create_redis_client},
 };
 
+/// Builds the router, wiring each route to its handler and attaching `state`.
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/", get(hello_world))
@@ -23,6 +24,7 @@ pub fn app(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Connects to Postgres and Redis, then builds the router. Panics if either connection fails.
 pub async fn init_router(config: Config) -> Router {
     let (redis, postgres) = tokio::join!(
         create_redis_client(&config.redis_url),
