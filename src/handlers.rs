@@ -1,18 +1,14 @@
 use axum::{
     Json,
     extract::{Path, State},
+    http::StatusCode,
 };
 use redis::AsyncCommands;
 
-use crate::{
-    config::EXPIRATION,
-    error::{ApiError, JSON_ERROR, REDIS_ERROR},
-    models::Todo,
-    state::AppState,
-};
+use crate::{config::EXPIRATION, error::ApiError, models::Todo, state::AppState};
 
 pub async fn cache_test(State(mut state): State<AppState>) -> Result<String, ApiError> {
-    let value: Option<String> = state.redis.get("mykey").await.map_err(REDIS_ERROR)?;
+    let value: Option<String> = state.redis.get("mykey").await?;
 
     Ok(format!("value: {:?}", value))
 }
@@ -25,14 +21,9 @@ pub async fn get_todo(
     State(mut state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<Todo>, ApiError> {
-    let value: Option<String> = state
-        .redis
-        .get(format!("todo:{id}"))
-        .await
-        .map_err(REDIS_ERROR)?;
+    let value: Option<String> = state.redis.get(format!("todo:{id}")).await?;
 
-    if let Some(v) = value {
-        let todo: Todo = serde_json::from_str(&v).map_err(JSON_ERROR)?;
+    if let Some(todo) = value.and_then(|v| serde_json::from_str(&v).ok()) {
         return Ok(Json(todo));
     }
 
@@ -42,22 +33,17 @@ pub async fn get_todo(
         id
     )
     .fetch_optional(&state.db)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .await?
+    .ok_or(ApiError::NotFound)?;
 
-    if let Some(todo) = todo {
-        let json_str = serde_json::to_string(&todo).map_err(JSON_ERROR)?;
-
+    if let Ok(json_str) = serde_json::to_string(&todo) {
         state
             .redis
             .set_ex::<_, _, ()>(format!("todo:{id}"), json_str, EXPIRATION)
-            .await
-            .map_err(REDIS_ERROR)?;
-
-        return Ok(Json(todo));
+            .await?;
     }
 
-    Err(ApiError::not_found(format!("Todo with id {id} not found.")))
+    Ok(Json(todo))
 }
 
 pub async fn create_todo(
@@ -65,7 +51,7 @@ pub async fn create_todo(
     Json(payload): Json<Todo>,
 ) -> Result<Json<Todo>, ApiError> {
     if payload.title.trim().is_empty() {
-        return Err(ApiError::bad_request("title is required"));
+        return Err(ApiError::Validation("title is required".to_string()));
     }
 
     let todo = sqlx::query_as!(
@@ -75,9 +61,9 @@ pub async fn create_todo(
         payload.description,
         payload.done.unwrap_or_default(),
     )
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
 
     Ok(Json(todo))
 }
@@ -88,7 +74,7 @@ pub async fn update_todo(
     Json(payload): Json<Todo>,
 ) -> Result<Json<Todo>, ApiError> {
     if payload.title.trim().is_empty() {
-        return Err(ApiError::bad_request("title is required"));
+        return Err(ApiError::Validation("title is required".to_string()));
     }
 
     let todo = sqlx::query_as!(
@@ -100,18 +86,12 @@ pub async fn update_todo(
         id
     )
     .fetch_optional(&state.db)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .await?
+    .ok_or(ApiError::NotFound)?;
 
-    if let Some(todo) = todo {
-        if let Err(e) = state.redis.del::<_, ()>(format!("todo:{id}")).await {
-            tracing::warn!(error = %e, todo_id = id, "failed to invalidate cache");
-        }
+    state.redis.del::<_, ()>(format!("todo:{id}")).await?;
 
-        return Ok(Json(todo));
-    }
-
-    Err(ApiError::not_found(format!("Todo with id {id} not found.")))
+    Ok(Json(todo))
 }
 
 pub async fn delete_todo(
@@ -124,15 +104,35 @@ pub async fn delete_todo(
         id
     )
     .fetch_optional(&state.db)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .await?
+    .ok_or(ApiError::NotFound)?;
 
-    if let Some(todo) = todo {
-        if let Err(e) = state.redis.del::<_, ()>(format!("todo:{id}")).await {
-            tracing::warn!(error = %e, todo_id = id, "failed to invalidate cache");
-        }
-        return Ok(Json(todo));
+    state.redis.del::<_, ()>(format!("todo:{id}")).await?;
+    Ok(Json(todo))
+}
+
+pub async fn done_todo(
+    Path(id): Path<i32>,
+    State(mut state): State<AppState>,
+) -> Result<StatusCode, ApiError> {
+    let res = sqlx::query!("UPDATE todos SET done = true WHERE id = $1", id)
+        .execute(&state.db)
+        .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
     }
 
-    Err(ApiError::not_found(format!("Todo with id {id} not found")))
+    state.redis.del::<_, ()>(format!("todo:{id}")).await?;
+
+    Ok(StatusCode::OK)
+}
+
+pub async fn list_all_todos(State(state): State<AppState>) -> Result<Json<Vec<Todo>>, ApiError> {
+    let res: Vec<Todo> = sqlx::query_as!(Todo, "SELECT id, title, description, done FROM todos")
+        .fetch_all(&state.db)
+        .await
+        .map_err(ApiError::Database)?;
+
+    Ok(Json(res))
 }

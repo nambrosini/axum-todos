@@ -1,10 +1,12 @@
 mod common;
 
+use std::collections::{HashSet, hash_set};
+
 use axum::{
     Router,
     body::Body,
     http::{Request, StatusCode},
-    response::Response,
+    response::{self, Response},
 };
 use axum_tutorial::models::Todo;
 use http_body_util::BodyExt;
@@ -210,4 +212,86 @@ async fn delete_todo_returns_404_when_missing(pool: PgPool) {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn done_todo_returns_200(pool: PgPool) {
+    let (app, _redis) = common::test_app(pool).await;
+    let todo = create(&app, "to complete").await;
+    assert!(!todo.done.unwrap());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/todo/{}/done", todo.id.unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .oneshot(
+            Request::get(format!("/todo/{}", todo.id.unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let todo: Todo = serde_json::from_value(body_json(response).await).unwrap();
+    assert_eq!(todo.done, Some(true));
+}
+
+#[sqlx::test]
+async fn done_todo_returns_404_not_found_when_missing(pool: PgPool) {
+    let (app, _redis) = common::test_app(pool).await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/todo/111111/done")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn list_all_todos_returns_200_3_elements(pool: PgPool) {
+    let (app, _redis) = common::test_app(pool).await;
+    let (t1, t2, t3) = tokio::join!(
+        create(&app, "Todo1"),
+        create(&app, "Todo2"),
+        create(&app, "Todo3"),
+    );
+    let todos: HashSet<Todo> = [t1, t2, t3].into_iter().collect();
+
+    let response = app
+        .oneshot(Request::get("/todos/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let res_todos: HashSet<Todo> = serde_json::from_value(body_json(response).await).unwrap();
+    assert_eq!(todos, res_todos);
+}
+
+#[sqlx::test]
+async fn list_all_todos_returns_200_no_elements(pool: PgPool) {
+    let (app, _redis) = common::test_app(pool).await;
+    let response = app
+        .oneshot(Request::get("/todos/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let res_todos: Vec<Todo> = serde_json::from_value(body_json(response).await).unwrap();
+    assert!(res_todos.is_empty());
 }

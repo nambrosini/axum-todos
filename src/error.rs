@@ -3,49 +3,46 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use redis::RedisError;
-use serde::Serialize;
+use serde_json::json;
+use thiserror::Error;
 
-/// Maps a Redis error to a generic `ApiError::internal`.
-pub const REDIS_ERROR: fn(RedisError) -> ApiError = |e| ApiError::internal(e.to_string());
-/// Maps a JSON (de)serialization error to a generic `ApiError::internal`.
-pub const JSON_ERROR: fn(serde_json::Error) -> ApiError = |e| ApiError::internal(e.to_string());
+#[derive(Error, Debug)]
+pub enum ApiError {
+    #[error("resource not found")]
+    NotFound,
 
-/// A JSON error response paired with the HTTP status code to send it with.
-#[derive(Serialize)]
-pub struct ApiError {
-    #[serde(skip)]
-    status: StatusCode,
-    error: String,
-}
+    #[error("invalid input: {0}")]
+    Validation(String),
 
-impl ApiError {
-    /// 404 response with `msg` as the error body.
-    pub fn not_found(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            error: msg.into(),
-        }
-    }
-    /// 400 response with `msg` as the error body.
-    pub fn bad_request(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            error: msg.into(),
-        }
-    }
-    /// 500 response with a generic body; logs `err` server-side so details aren't leaked to clients.
-    pub fn internal(err: impl std::fmt::Display) -> Self {
-        tracing::error!(%err, "internal error");
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: "internal server error".to_string(),
-        }
-    }
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+
+    #[error("redis error: {0}")]
+    Redis(#[from] redis::RedisError),
+
+    #[error("internal error")]
+    Internal(#[from] anyhow::Error),
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(self)).into_response()
+        let (status, message) = match &self {
+            ApiError::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
+            ApiError::Validation(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+            ApiError::Database(e) => {
+                tracing::error!("db error: {:?}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+            }
+            ApiError::Redis(e) => {
+                tracing::error!("redis error: {:?}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+            }
+            ApiError::Internal(e) => {
+                tracing::error!("internal error: {:?}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+            }
+        };
+
+        (status, Json(json!({"error": message}))).into_response()
     }
 }
