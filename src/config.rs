@@ -1,6 +1,9 @@
 /// Redis cache TTL, in seconds, for cached todos.
 pub const EXPIRATION: u64 = 3600;
 
+/// Secret used to sign and verify JWTs.
+pub const JWT_SECRET: &[u8] = b"your-secret-key";
+
 /// Database and cache connection strings, loaded from the environment.
 pub struct Config {
     pub db_url: String,

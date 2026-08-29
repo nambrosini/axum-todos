@@ -22,6 +22,9 @@ pub enum ApiError {
 
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
+
+    #[error("unauthorized")]
+    Unauthorized,
 }
 
 impl IntoResponse for ApiError {
@@ -41,6 +44,7 @@ impl IntoResponse for ApiError {
                 tracing::error!("internal error: {:?}", e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
             }
+            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
         };
 
         (status, Json(json!({"error": message}))).into_response()

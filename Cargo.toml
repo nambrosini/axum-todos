@@ -15,6 +15,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros", "uuid", "chrono", "json"] }
 thiserror = "2.0.20"
 anyhow = "1.0.104"
+jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"] }
+axum-extra = { version = "0.12.6", features = ["typed-header"] }
+argon2 = "0.6.0"
+chrono = { version = "0.4.45", features = ["serde"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }

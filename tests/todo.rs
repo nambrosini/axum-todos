@@ -1,14 +1,15 @@
 mod common;
 
-use std::collections::{HashSet, hash_set};
+use std::collections::HashSet;
 
 use axum::{
     Router,
     body::Body,
     http::{Request, StatusCode},
-    response::{self, Response},
+    response::Response,
 };
-use axum_tutorial::models::Todo;
+use axum_tutorial::{auth::create_jwt, models::todo::Todo};
+use chrono::Duration;
 use http_body_util::BodyExt;
 use redis::AsyncCommands;
 use serde_json::{Value, json};
@@ -20,12 +21,29 @@ async fn body_json(response: Response) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+fn auth_header() -> String {
+    format!(
+        "Bearer {}",
+        create_jwt("test-user", Duration::minutes(15)).unwrap()
+    )
+}
+
 fn json_request(method: &str, uri: &str, body: Value) -> Request<Body> {
     Request::builder()
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
+        .header("authorization", auth_header())
         .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn empty_request(method: &str, uri: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", auth_header())
+        .body(Body::empty())
         .unwrap()
 }
 
@@ -59,7 +77,27 @@ async fn create_todo_returns_the_created_todo(pool: PgPool) {
     let todo: Todo = serde_json::from_value(body_json(response).await).unwrap();
     assert_eq!(todo.title, "write tests");
     assert_eq!(todo.description.as_deref(), Some("for all handlers"));
-    assert_eq!(todo.done, Some(false));
+    assert!(!todo.done);
+}
+
+#[sqlx::test]
+async fn create_todo_returns_200_only_title_provided(pool: PgPool) {
+    let (app, _redis) = common::test_app(pool).await;
+
+    let response = app
+        .oneshot(json_request(
+            "POST",
+            "/todo/",
+            json!({ "title": "write tests"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let todo: Todo = serde_json::from_value(body_json(response).await).unwrap();
+    assert_eq!(todo.title, "write tests");
+    assert!(todo.description.is_none());
+    assert!(!todo.done);
 }
 
 #[sqlx::test]
@@ -83,7 +121,7 @@ async fn get_todo_returns_404_when_missing(pool: PgPool) {
     let (app, _redis) = common::test_app(pool).await;
 
     let response = app
-        .oneshot(Request::get("/todo/999999").body(Body::empty()).unwrap())
+        .oneshot(empty_request("GET", "/todo/999999"))
         .await
         .unwrap();
 
@@ -97,11 +135,7 @@ async fn get_todo_hits_db_then_populates_cache(pool: PgPool) {
 
     let response = app
         .clone()
-        .oneshot(
-            Request::get(format!("/todo/{}", created.id.unwrap()))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(empty_request("GET", &format!("/todo/{}", created.id)))
         .await
         .unwrap();
 
@@ -109,7 +143,7 @@ async fn get_todo_hits_db_then_populates_cache(pool: PgPool) {
     let todo: Todo = serde_json::from_value(body_json(response).await).unwrap();
     assert_eq!(todo.id, created.id);
 
-    let key = format!("todo:{}", created.id.unwrap());
+    let key = format!("todo:{}", created.id);
     let cached: Option<String> = redis.get(&key).await.unwrap();
     let _: () = redis.del(&key).await.unwrap();
     assert!(cached.is_some(), "expected get_todo to populate the cache");
@@ -123,11 +157,7 @@ async fn update_todo_returns_200_and_invalidates_cache(pool: PgPool) {
     // populate the cache first so we can prove the update invalidates it
     let _ = app
         .clone()
-        .oneshot(
-            Request::get(format!("/todo/{}", created.id.unwrap()))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(empty_request("GET", &format!("/todo/{}", created.id)))
         .await
         .unwrap();
 
@@ -135,7 +165,7 @@ async fn update_todo_returns_200_and_invalidates_cache(pool: PgPool) {
         .clone()
         .oneshot(json_request(
             "PUT",
-            &format!("/todo/{}", created.id.unwrap()),
+            &format!("/todo/{}", created.id),
             json!({ "title": "after", "description": null, "done": true }),
         ))
         .await
@@ -144,9 +174,9 @@ async fn update_todo_returns_200_and_invalidates_cache(pool: PgPool) {
     assert_eq!(response.status(), StatusCode::OK);
     let updated: Todo = serde_json::from_value(body_json(response).await).unwrap();
     assert_eq!(updated.title, "after");
-    assert!(updated.done.unwrap());
+    assert!(updated.done);
 
-    let key = format!("todo:{}", created.id.unwrap());
+    let key = format!("todo:{}", created.id);
     let exists: bool = redis.exists(&key).await.unwrap();
     let _: () = redis.del(&key).await.unwrap();
     assert!(!exists, "expected update_todo to invalidate the cache");
@@ -175,11 +205,7 @@ async fn delete_todo_returns_200_and_removes_row_and_cache(pool: PgPool) {
 
     let response = app
         .clone()
-        .oneshot(
-            Request::delete(format!("/todo/{}", created.id.unwrap()))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(empty_request("DELETE", &format!("/todo/{}", created.id)))
         .await
         .unwrap();
 
@@ -187,16 +213,12 @@ async fn delete_todo_returns_200_and_removes_row_and_cache(pool: PgPool) {
 
     let follow_up = app
         .clone()
-        .oneshot(
-            Request::get(format!("/todo/{}", created.id.unwrap()))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(empty_request("GET", &format!("/todo/{}", created.id)))
         .await
         .unwrap();
     assert_eq!(follow_up.status(), StatusCode::NOT_FOUND);
 
-    let key = format!("todo:{}", created.id.unwrap());
+    let key = format!("todo:{}", created.id);
     let exists: bool = redis.exists(&key).await.unwrap();
     let _: () = redis.del(&key).await.unwrap();
     assert!(!exists);
@@ -207,7 +229,7 @@ async fn delete_todo_returns_404_when_missing(pool: PgPool) {
     let (app, _redis) = common::test_app(pool).await;
 
     let response = app
-        .oneshot(Request::delete("/todo/999999").body(Body::empty()).unwrap())
+        .oneshot(empty_request("DELETE", "/todo/999999"))
         .await
         .unwrap();
 
@@ -218,33 +240,25 @@ async fn delete_todo_returns_404_when_missing(pool: PgPool) {
 async fn done_todo_returns_200(pool: PgPool) {
     let (app, _redis) = common::test_app(pool).await;
     let todo = create(&app, "to complete").await;
-    assert!(!todo.done.unwrap());
+    assert!(!todo.done);
 
     let response = app
         .clone()
-        .oneshot(
-            Request::post(format!("/todo/{}/done", todo.id.unwrap()))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(empty_request("POST", &format!("/todo/{}/done", todo.id)))
         .await
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
 
     let response = app
-        .oneshot(
-            Request::get(format!("/todo/{}", todo.id.unwrap()))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(empty_request("GET", &format!("/todo/{}", todo.id)))
         .await
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
 
     let todo: Todo = serde_json::from_value(body_json(response).await).unwrap();
-    assert_eq!(todo.done, Some(true));
+    assert!(todo.done);
 }
 
 #[sqlx::test]
@@ -252,11 +266,7 @@ async fn done_todo_returns_404_not_found_when_missing(pool: PgPool) {
     let (app, _redis) = common::test_app(pool).await;
     let response = app
         .clone()
-        .oneshot(
-            Request::post("/todo/111111/done")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(empty_request("POST", "/todo/111111/done"))
         .await
         .unwrap();
 
@@ -273,10 +283,7 @@ async fn list_all_todos_returns_200_3_elements(pool: PgPool) {
     );
     let todos: HashSet<Todo> = [t1, t2, t3].into_iter().collect();
 
-    let response = app
-        .oneshot(Request::get("/todos/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = app.oneshot(empty_request("GET", "/todos/")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
     let res_todos: HashSet<Todo> = serde_json::from_value(body_json(response).await).unwrap();
@@ -286,10 +293,7 @@ async fn list_all_todos_returns_200_3_elements(pool: PgPool) {
 #[sqlx::test]
 async fn list_all_todos_returns_200_no_elements(pool: PgPool) {
     let (app, _redis) = common::test_app(pool).await;
-    let response = app
-        .oneshot(Request::get("/todos/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = app.oneshot(empty_request("GET", "/todos/")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
     let res_todos: Vec<Todo> = serde_json::from_value(body_json(response).await).unwrap();
